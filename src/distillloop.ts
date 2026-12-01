@@ -1,10 +1,10 @@
 // 后台沉淀循环（编排层）：候选筛选 → 池并行 digest → 写 📌 知识卡 → 清理 → 单次持久化 → 报告。
 // 纪律：对话进行中不跑（busy 探针）；打开中的会话不碰；写卡先过契约校验；
 // 清理只删确定性垃圾；空 digest 也记指纹防反复重试。循环仅应用打开时运行。
-import { App, Notice } from "obsidian";
+import { App, Notice, TFile } from "obsidian";
 import type NewtonPlugin from "./main";
 import { newtonPool, isChatBusy, activeChatSessionId } from "./chat";
-import { extractDigest, distillCardMarkdown, knowledgeCardPath, isDigestStale, contentFingerprint, redactSecrets } from "./digest";
+import { extractDigest, distillCardMarkdown, knowledgeCardPath, isDigestStale, shouldSkipDistill, contentFingerprint, redactSecrets, sessionIdFromSource } from "./digest";
 import { classifySession } from "./cleanup";
 import { validateCard, localNow, parseFm, splitFm } from "./contract";
 import { loadVocab, ensureDir, appendMemoryEntries } from "./actions";
@@ -22,7 +22,7 @@ import {
   validateReportCard,
   type PeriodRange,
 } from "./report";
-import { buildSynthesisInput, runSynthesis, applyLinks, type SynthesisReport } from "./synthesis";
+import { buildSynthesisInput, runSynthesis, applyLinks, MAX_INPUT_CARDS, type SynthesisReport } from "./synthesis";
 import type { ChatSession } from "./sessions";
 
 export interface DistillReport {
@@ -66,6 +66,33 @@ export class DistillLoop {
     void this.run(trigger);
   }
 
+  /** 崩溃恢复：知识卡已创建但 distilledAt 尚未持久化时，从 source 的会话 ID 对账，防重启重复建卡。 */
+  private async recoverDistilledMarkers(): Promise<void> {
+    const pending = new Map(
+      this.plugin.sessions.filter((s) => !s.distilledAt).map((s) => [s.id, s]),
+    );
+    if (!pending.size) return;
+    let recovered = 0;
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      if (!f.path.startsWith("05 Notes/Knowledge/") || !pending.size) continue;
+      try {
+        const text = await this.app.vault.read(f);
+        const source = String(parseFm(splitFm(text).fm).source ?? "");
+        const id = sessionIdFromSource(source);
+        if (!id) continue;
+        const session = pending.get(id);
+        if (!session) continue;
+        session.distilledAt = f.stat?.mtime || Date.now();
+        session.distilledTo = f.path;
+        pending.delete(id);
+        recovered++;
+      } catch (e) {
+        console.warn("newton distill: 恢复标记时读取知识卡失败", f.path, e);
+      }
+    }
+    if (recovered) await this.plugin.saveSessions();
+  }
+
   private candidates(now: number): ChatSession[] {
     const st = this.plugin.settings;
     const openId = activeChatSessionId();
@@ -87,6 +114,7 @@ export class DistillLoop {
     this.running = true;
     const report: DistillReport = { ranAt: Date.now(), trigger, distilled: 0, skippedEmpty: 0, cleaned: 0, failed: 0, memorized: 0 };
     try {
+      await this.recoverDistilledMarkers();
       const cands = this.candidates(Date.now());
       const cfg = this.plugin.llm().cfg;
       await Promise.all(
@@ -97,7 +125,7 @@ export class DistillLoop {
               // 写标记前按 id 重取当前对象：digest 在飞期间用户可能打开/续聊该会话，
               // persistSession 会整对象替换数组项，写旧对象 = 标记丢失 = 重复写卡
               const cur = this.plugin.sessions.find((x) => x.id === c.id);
-              if (!cur || cur.digest || cur.distilledAt) return;
+              if (!cur || shouldSkipDistill(cur.digest, cur.distilledAt, cur.messages)) return;
               if (digest && digest.fingerprint !== contentFingerprint(cur.messages)) return; // 内容已变，弃用本轮结果
               // 记忆挖矿（v0.10.0）：digest 顺带提取的个人口径候选 → 脱敏 → 共享写入器；失败不阻塞沉淀主路径
               if (this.plugin.settings.memoryMining && digest?.memory?.length) {
@@ -151,6 +179,8 @@ export class DistillLoop {
               cur.distilledAt = Date.now();
               cur.distilledTo = path;
               report.distilled++;
+              // 卡片与标记分属 vault/data.json 两条存储；成功后立即落标记，缩小崩溃重复建卡窗口。
+              await this.plugin.saveSessions();
             } catch (e) {
               report.failed++;
               console.warn("newton distill: 候选失败", c.id, e);
@@ -230,11 +260,21 @@ export class DistillLoop {
         .map((s) => ({ title: s.title, digest: s.digest! }))
         .filter((x) => x.digest.tldr);
       const rows = await loadVocab(this.app);
-      const cardTitles = rows
+      const cardRows = rows
         .filter((r) => String(r.fm.type) === "note" && String(r.fm.subtype) === "knowledge" && String(r.fm.archived ?? "") !== "true")
         .sort((a, b) => String(b.fm.updatedAt ?? "").localeCompare(String(a.fm.updatedAt ?? "")))
-        .map((r) => r.basename);
-      const input = buildSynthesisInput(digests, cardTitles);
+        .slice(0, MAX_INPUT_CARDS);
+      // 只给标题会让模型凭名字猜内容关系；限量读正文摘要，关联与矛盾判断才有证据。
+      const cards = await Promise.all(
+        cardRows.map(async (r) => {
+          const file = this.app.vault.getAbstractFileByPath(r.path);
+          return {
+            title: r.basename,
+            excerpt: file instanceof TFile ? splitFm(await this.app.vault.read(file)).body.slice(0, 1000) : "",
+          };
+        }),
+      );
+      const input = buildSynthesisInput(digests, cards);
       const out = await newtonPool.run("synthesis:main", () => runSynthesis(this.plugin.llm().cfg, input));
       const applied = await applyLinks(this.app, out.links);
       report.linksApplied = applied.applied;
@@ -291,14 +331,20 @@ export class DistillLoop {
     }
     if (!st.apiKey || !st.model) {
       // 未配 LLM 也能出报告：数据节确定性渲染，只是没有洞察段
-      void this.generateReports(trigger, pending);
+      void this.generateReports(trigger, pending).catch((e) => {
+        console.error("newton report: 未处理异常", e);
+        new Notice(`Newton 周期报告失败：${(e as Error).message}`, 10000);
+      });
       return;
     }
     if (isChatBusy()) {
       if (trigger === "command") new Notice("周报/月报/日记：对话进行中，稍后自动再试", 8000);
       return;
     }
-    void this.generateReports(trigger, pending);
+    void this.generateReports(trigger, pending).catch((e) => {
+      console.error("newton report: 未处理异常", e);
+      new Notice(`Newton 周期报告失败：${(e as Error).message}`, 10000);
+    });
   }
 
   private async generateReports(

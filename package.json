@@ -1,11 +1,12 @@
 {
   "name": "newton",
-  "version": "0.10.5",
+  "version": "0.10.7",
   "description": "SecondBrain 全功能 AI 插件 Newton：对话/捕获/分诊/搜索/历史会话（契约层与 AGENTS.md 同源）",
   "main": "main.js",
   "scripts": {
     "build": "node esbuild.config.mjs production",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js"
   },
   "keywords": [
     "obsidian",

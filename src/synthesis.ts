@@ -31,7 +31,7 @@ export interface SynthesisReport {
 const MAX_LINKS = 5;
 const MAX_INSIGHTS = 5;
 const MAX_INPUT_DIGESTS = 20;
-const MAX_INPUT_CARDS = 50;
+export const MAX_INPUT_CARDS = 50;
 /** 单轮最多写入的关联数——首跑面对全量历史时的批量熔断。 */
 const APPLY_CAP = 10;
 
@@ -39,13 +39,14 @@ export const SYNTHESIS_SYSTEM_PROMPT = `你是知识库的深层合成器，看�
 {"links":[{"card":"卡A标题","target":"卡B标题","why":"≤40字关联理由"}],"insights":[{"text":"≤60字洞察","evidence":"≤40字依据（引用哪些会话/卡片）"}]}
 
 links：card 与 target 都必须逐字取自「知识卡清单」的卡名（会话沉淀只用来发现关联，不能作为 link 端点）；每张卡最多被链 2 次；同向重复（A→B 与 B→A）只提一条。
+关联必须以清单中给出的正文摘要为证据，不得仅凭标题相似推断双方结论相同。内容重合时说明具体共同点；结论冲突时用「可能冲突，需人工核对」等中性理由，不得编造双方观点。摘要不足以判断就不要建 link。
 insights 抓三类：多轮对话反复出现的主题；知识卡之间的重合或矛盾（建议合并/对齐）；值得升格为项目的信号。洞察是推测，必须有证据。
 没有值得报告的就返回空: {"links":[],"insights":[]}。宁缺勿滥，各最多 5 条。
 只输出 JSON 对象本身`;
 
 export function buildSynthesisInput(
   digests: Array<{ title: string; digest: SessionDigestData }>,
-  cardTitles: string[],
+  cards: Array<{ title: string; excerpt: string }>,
 ): string {
   const lines: string[] = ["## 近期会话沉淀"];
   const ds = digests.slice(0, MAX_INPUT_DIGESTS);
@@ -54,11 +55,15 @@ export function buildSynthesisInput(
     lines.push(`- ${d.title}：${d.digest.tldr}${d.digest.tags.length ? `（${d.digest.tags.join("/")}）` : ""}${bullets ? `｜${bullets}` : ""}`);
   }
   if (!ds.length) lines.push("-（无）");
-  lines.push("", "## 知识卡清单");
-  const cs = cardTitles.slice(0, MAX_INPUT_CARDS);
-  for (const c of cs) lines.push(`- ${c}`);
+  lines.push("", "## 知识卡清单（标题 + 正文摘要；关联判断必须以摘要为证据）");
+  const cs = cards.slice(0, MAX_INPUT_CARDS);
+  for (const c of cs) {
+    const title = scrub(redactSecrets(c.title).text, 80);
+    const excerpt = scrub(redactSecrets(c.excerpt).text, 800) || "（无正文摘要，不足以判断内容关系）";
+    lines.push(`- ${title}：${excerpt}`);
+  }
   if (!cs.length) lines.push("-（无）");
-  if (cardTitles.length > MAX_INPUT_CARDS) lines.push(`…共${cardTitles.length}张`);
+  if (cards.length > MAX_INPUT_CARDS) lines.push(`…共${cards.length}张`);
   return lines.join("\n");
 }
 

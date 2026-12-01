@@ -74,6 +74,15 @@ export function isDigestStale(d: SessionDigestData | undefined, messages: ChatMe
   return d.fingerprint !== contentFingerprint(messages);
 }
 
+/** 执行阶段的幂等门：已出卡或同内容已有 digest 才跳过；空 digest 在续聊后必须允许重试。 */
+export function shouldSkipDistill(
+  digest: SessionDigestData | undefined,
+  distilledAt: number | undefined,
+  messages: ChatMessage[],
+): boolean {
+  return Boolean(distilledAt) || Boolean(digest && !isDigestStale(digest, messages));
+}
+
 export const DIGEST_SYSTEM_PROMPT = `你是知识守门人。判断这轮对话是否含有**三个月后仍值得查回**的知识。只输出一行 JSON（不要围栏、不要解释）:
 {"tldr":"知识点标题≤30字","tags":["标签1","标签2"],"bullets":["要点1","要点2"],"memory":[{"type":"全局","content":"…"}]}
 
@@ -193,6 +202,18 @@ export function knowledgeCardPath(title: string): string {
   return `05 Notes/Knowledge/📌 ${safeTitle(title)}.md`;
 }
 
+export function sessionIdFromSource(source: string): string | null {
+  return /（会话\s+([A-Za-z0-9]+)）$/.exec(source)?.[1] ?? null;
+}
+
+/** frontmatter source 限长时保留末尾会话 ID，供崩溃后的 distilledAt 恢复。 */
+export function truncateSource(source: string, cap = 80): string {
+  if (source.length <= cap) return source;
+  const suffix = /（会话\s+[A-Za-z0-9]+）$/.exec(source)?.[0];
+  if (suffix && suffix.length < cap) return source.slice(0, cap - suffix.length) + suffix;
+  return source.slice(0, cap);
+}
+
 /** 生成知识卡 Markdown（内容全部过脱敏）。frontmatter 遵守 vault 契约（note+knowledge 的 status 枚举见 SUBTYPE_ENUMS）。 */
 export function distillCardMarkdown(o: {
   title: string;
@@ -202,7 +223,9 @@ export function distillCardMarkdown(o: {
 }): { markdown: string; title: string; hits: number } {
   const t = redactSecrets(safeTitle(o.title));
   const title = t.text.trim() || "对话沉淀";
-  let hits = t.hits;
+  // source 来自会话标题（即用户首条消息的截断），同样可能含密钥；正文与 frontmatter 共用脱敏结果。
+  const source = redactSecrets(String(o.source || "Newton 对话"));
+  let hits = t.hits + source.hits;
   const tagLines = ["knowledge", ...o.digest.tags.filter((x) => x !== "knowledge")]
     .slice(0, MAX_TAGS)
     .map((x) => `  - ${x}`);
@@ -211,7 +234,7 @@ export function distillCardMarkdown(o: {
     "type: note",
     "subtype: knowledge",
     `title: ${JSON.stringify(title)}`,
-    `source: ${JSON.stringify(String(o.source || "Newton 对话").slice(0, 80))}`,
+    `source: ${JSON.stringify(truncateSource(source.text))}`,
     "status: active",
     "tags:",
     ...tagLines,
@@ -222,7 +245,7 @@ export function distillCardMarkdown(o: {
     "",
     `# 📌 ${title}`,
     "",
-    `> 来源：${String(o.source || "Newton 对话")} · Newton 自动沉淀`,
+    `> 来源：${source.text} · Newton 自动沉淀`,
     "",
     "## 知识点",
     "",

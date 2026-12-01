@@ -21,11 +21,14 @@ import {
   setCheckins,
   setCheckinNotes,
   setField,
+  setStringList,
   setTags,
   splitFm,
   taskFileName,
   meetingFileName,
   validateCard,
+  validDate,
+  validDue,
   validIcon,
   wikilinkStem,
   yamlScalar,
@@ -47,6 +50,8 @@ import { bytesToDataUrl, dataUrlToBytes, guessMime, humanSize, type Attachment }
 /** 动作执行上下文：当前会话内仍然持有内容的附件（save_attachment 的数据源）。 */
 export interface ActionContext {
   attachments: Attachment[];
+  /** create_card(from_current)：当前活动 Markdown 的真实路径，由 chat 层提供。 */
+  activePath?: string | null;
 }
 
 export interface SbAction {
@@ -69,6 +74,8 @@ export interface SbAction {
   tags?: string[];
   icon?: string;
   note?: string;
+  /** checkin_habit：replace（默认，纠正/给出完整新注记）或 append（明确追加一场活动）。 */
+  noteMode?: "replace" | "append";
   force?: boolean;
   date?: string;
   time?: string;
@@ -88,6 +95,24 @@ export interface SbAction {
   content?: string;
   /** remember：append（默认）/rewrite（全量改写）。 */
   mode?: string;
+  /** create_card：note 子类型 / goal 层级 / 创建后补写的属性。 */
+  subtype?: string;
+  level?: string;
+  properties?: Record<string, unknown>;
+  from_current?: boolean;
+  open?: boolean;
+  /** enrich_card：数组字段显式替换（默认合并去重）。 */
+  replace?: boolean;
+  progress?: number | string;
+  deadline?: string;
+  frequency?: string;
+  evidence?: boolean | string;
+  daily_checklist?: string[];
+  role?: string;
+  org?: string;
+  url?: string;
+  author?: string;
+  description?: string;
 }
 
 export interface ActionResult {
@@ -97,6 +122,9 @@ export interface ActionResult {
   kind: "write" | "query";
   /** read_attachment 带回的库内附件（图/PDF dataUrl 或文本正文）——回喂下一轮多模态输入，持久化照常剥离。 */
   attachment?: Attachment;
+  /** create_card：实际新卡路径；open:true 时由 chat 层打开。 */
+  createdPath?: string;
+  openPath?: string;
   /** 触及卡的契约类型（enrich/rename 回填；chat 层据此按需注入类型记忆）。 */
   touchedType?: string;
 }
@@ -119,6 +147,133 @@ export interface VaultApi {
   };
 }
 
+/** create_card 支持的模板族（与 v0.10.6 已部署实现一致）。 */
+const NOTE_CARD_SPECS: Record<string, { template: string; prefix: string; directory: string }> = {
+  blog: { template: "Blog", prefix: "✍️", directory: "Blog" },
+  clip: { template: "Clip", prefix: "📎", directory: "Clip" },
+  inspiration: { template: "Inspiration", prefix: "💡", directory: "Inspiration" },
+  knowledge: { template: "Knowledge", prefix: "📌", directory: "Knowledge" },
+  learning: { template: "Learning", prefix: "📖", directory: "Learning" },
+  handbook: { template: "Handbook", prefix: "📋", directory: "Handbook" },
+};
+const CORE_CARD_SPECS: Record<string, { template: string; prefix: string }> = {
+  area: { template: "Areas/Area", prefix: "📂" },
+  project: { template: "Projects/Project", prefix: "🚀" },
+  habit: { template: "Habits/Habit", prefix: "🔄" },
+  contact: { template: "Contacts/Contact", prefix: "👤" },
+  topic: { template: "Topics/Topic", prefix: "📓" },
+};
+
+/** 仅执行模板中已有明确语义的动态语法；遇到其他 <% %> 宁可拒绝，不原样落一张坏卡。 */
+export function renderCardTemplate(template: string, stem: string, date: string, time: string): string | null {
+  const compact = date.replace(/-/g, "");
+  const replacements: Record<string, string> = {
+    "YYYY-MM-DD": date,
+    "YYYY-MM-DDTHH:mm": `${date}T${time}`,
+    "YYYY-MM-DD HH:mm": `${date} ${time}`,
+    YYYY: date.slice(0, 4),
+    "YYYY-MM": date.slice(0, 7),
+    "YYYY-[Q]Q": `${date.slice(0, 4)}-Q${Math.ceil(Number(date.slice(5, 7)) / 3)}`,
+    YYYYMM: compact.slice(0, 6),
+  };
+  const monthEnd = new Date(Number(date.slice(0, 4)), Number(date.slice(5, 7)), 0).getDate();
+  const out = template
+    .replace(/<%\s*tp\.file\.title\.replace\(\s*(['"])(.*?)\1\s*,\s*(['"])\3\s*\)\s*%>/g, (_all, _q, prefix) => stem.replace(prefix, ""))
+    .replace(/<%\s*tp\.file\.title\s*%>/g, () => stem)
+    .replace(/<%\s*tp\.date\.now\(\s*['"]([^'"]+)['"]\s*\)\s*%>/g, (all, format) => replacements[format] ?? all)
+    .replace(/<%\s*moment\(\)\.endOf\(['"]month['"]\)\.format\(['"]YYYY-MM-DD['"]\)\s*%>/g, `${date.slice(0, 8)}${String(monthEnd).padStart(2, "0")}`);
+  return out.includes("<%") ? null : out;
+}
+
+async function runCreateCard(app: VaultApi, act: SbAction, ctx?: ActionContext): Promise<ActionResult> {
+  const fail = (message: string): ActionResult => ({ ok: false, action: "create_card", kind: "write", message });
+  const type = String(act.type ?? "").trim();
+  const subtype = String(act.subtype ?? "").trim();
+  const level = String(act.level ?? "").trim();
+  const noteSpec = Object.prototype.hasOwnProperty.call(NOTE_CARD_SPECS, subtype) ? NOTE_CARD_SPECS[subtype] : undefined;
+  const coreSpec = Object.prototype.hasOwnProperty.call(CORE_CARD_SPECS, type) ? CORE_CARD_SPECS[type] : undefined;
+  if (type === "note" && !noteSpec) return fail("笔记 subtype 须为 blog/clip/inspiration/knowledge/learning/handbook");
+  if (type === "goal" && !["annual", "quarterly", "monthly", "longterm"].includes(level)) return fail("目标须指定 level: annual/quarterly/monthly/longterm");
+  if (type !== "note" && type !== "goal" && !coreSpec) return fail("支持 goal/area/project/habit/contact/topic/note；任务、会议和日记请使用既有专用动作");
+  const prefix = type === "note" ? noteSpec!.prefix : type === "goal" ? "🎯" : coreSpec!.prefix;
+  let title = Array.from(String(act.title ?? "")
+    .replace(/[\x00-\x1f\x7f/\\:*?"<>|\[\]#^]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()).slice(0, 100).join("");
+  if (title.startsWith(prefix)) title = title.slice(prefix.length).trim();
+  title = title.replace(/^\.+/, "").trim();
+  if (!title) return fail("缺少有效 title 参数");
+  const { date: today, time } = localNow();
+  const date = act.date === undefined ? today : String(act.date).trim();
+  if (!validDate(date)) return fail("date 须为真实存在的 YYYY-MM-DD");
+  if (act.date !== undefined && type !== "goal") return fail("date 仅用于指定目标所属周期");
+  const [year, month] = date.split("-");
+  const quarter = `Q${Math.ceil(Number(month) / 3)}`;
+  const stem = `${prefix} ${title}`;
+  let templatePath = "";
+  let path = "";
+  if (type === "goal") {
+    const template = { annual: "Annual", quarterly: "Quarterly", monthly: "Monthly", longterm: "LongTerm" }[level]!;
+    templatePath = `99 Templates/Goals/Goal-${template}.md`;
+    const dir = level === "longterm" ? "01 Goals" : level === "annual" ? `01 Goals/${year}` : level === "quarterly" ? `01 Goals/${year}/${quarter}` : `01 Goals/${year}/${quarter}/${month}`;
+    path = `${dir}/${stem}.md`;
+  } else if (type === "note") {
+    templatePath = `99 Templates/Notes/${noteSpec!.template}.md`;
+    const dir = noteSpec!.directory;
+    path = subtype === "blog"
+      ? `05 Notes/${dir}/${today.slice(0, 7).replace("-", "")}/${title}/${stem}.md`
+      : subtype === "clip" || subtype === "learning"
+        ? `05 Notes/${dir}/${today.slice(0, 4)}/${today.slice(5, 7)}/${stem}.md`
+        : `05 Notes/${dir}/${stem}.md`;
+  } else {
+    templatePath = `99 Templates/${coreSpec!.template}.md`;
+    path = type === "area" ? `02 Areas/${title}/${stem}.md`
+      : type === "project" ? `03 Projects/${today.slice(0, 4)}/${title}/${stem}.md`
+        : type === "habit" ? `07 Habits/${stem}.md`
+          : type === "contact" ? `05 Notes/Contacts/${stem}.md`
+            : `05 Notes/Topics/${title}/${stem}.md`;
+  }
+  let source = "";
+  if (act.from_current === true) {
+    const current = app.vault.getMarkdownFiles().find((f) => f.path === ctx?.activePath);
+    if (!current || !current.path.endsWith(".md") || /[\[\]|#\r\n]/.test(current.path)) return fail("没有可关联的当前 Markdown 文件，请先打开来源卡");
+    source = current.path.replace(/\.md$/, "");
+  }
+  const link = `[[${path.replace(/\.md$/, "")}]]`;
+  if (app.vault.getAbstractFileByPath(path)) {
+    return { ok: true, action: "create_card", kind: "write", touchedType: type, ...(act.open === true ? { openPath: path } : {}), message: `同名卡片已存在（未覆盖）: ${link}${source ? "\n来源关联未写入已有卡片" : ""}` };
+  }
+  const templateFile = app.vault.getMarkdownFiles().find((f) => f.path === templatePath);
+  if (!templateFile) return fail(`找不到卡片模板: ${templatePath}`);
+  const rendered = renderCardTemplate(await app.vault.read(templateFile), stem, today, time);
+  if (rendered === null) return fail(`模板包含不支持的动态语法，未创建: ${templatePath}`);
+  const parsedTemplate = splitFm(rendered);
+  const nameField = type === "area" || type === "project" || type === "contact" ? "name" : "title";
+  let fm = setField(parsedTemplate.fm, nameField, JSON.stringify(title));
+  if (type === "goal") {
+    if (level === "annual") fm = setField(fm, "year", year);
+    if (level === "quarterly") fm = setField(fm, "quarter", `${year}-${quarter}`);
+    if (level === "monthly") {
+      fm = setField(fm, "month", `${year}-${month}`);
+      fm = setField(fm, "deadline", `${year}-${month}-${String(new Date(Number(year), Number(month), 0).getDate()).padStart(2, "0")}`);
+    }
+  }
+  let content = parsedTemplate.pre.join("\n") + "\n" + fm.join("") + parsedTemplate.body.replace(/^# .+$/m, () => `# ${title}`);
+  const renderedFm = parseFm(splitFm(content).fm);
+  if (renderedFm.type !== type || (type === "note" && renderedFm.subtype !== subtype) || (type === "goal" && renderedFm.level !== level)) return fail("模板类型与请求不一致，未创建");
+  const errs = validateCard(path, renderedFm);
+  if (errs.length) return fail(`创建未执行（校验失败）: ${errs.join("；")}`);
+  if (source) {
+    const sourceLine = `- 来源：[[${source}]]`;
+    content = type === "note" && subtype === "blog" && /^##\s+.*参考资料.*$/m.test(content)
+      ? content.replace(/(^##\s+.*参考资料.*$)/m, (heading) => `${heading}\n\n${sourceLine}`)
+      : content.replace(/\s*$/, "") + `\n\n## 关联来源\n\n${sourceLine}\n`;
+  }
+  await ensureDir(app, path);
+  await app.vault.create(path, content);
+  return { ok: true, action: "create_card", kind: "write", touchedType: type, createdPath: path, ...(act.open === true ? { openPath: path } : {}), message: `已创建: ${link}${source ? `\n已关联来源: [[${source}]]` : ""}` };
+}
+
 /** 月份目录可能不存在（新月/新库首次建卡）；逐级兜底建目录，已存在静默。 */
 export async function ensureDir(app: VaultApi, filePath: string): Promise<void> {
   if (!app.vault.createFolder) return;
@@ -135,6 +290,7 @@ export async function ensureDir(app: VaultApi, filePath: string): Promise<void> 
 }
 
 export const ACTION_NAMES = [
+  "create_card",
   "create_task",
   "create_meeting",
   "complete_task",
@@ -156,6 +312,53 @@ export const ACTION_NAMES = [
   "read_memory",
 ] as const;
 export const QUERY_ACTIONS = ["count_tasks", "list_tasks", "search_cards", "list_inbox", "today_brief", "period_brief", "read_attachment", "read_memory"];
+
+/** 查询/写动作同轮去重的完整指纹：递归排序对象键，避免漏掉 range/offset/properties 等参数。 */
+export function actionFingerprint(action: SbAction): string {
+  const normalize = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(normalize);
+    if (v && typeof v === "object") {
+      return Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, normalize(x)]));
+    }
+    return v;
+  };
+  return JSON.stringify(normalize(action));
+}
+
+/** 系统动作回报只会由插件以独立 user 消息追加；助手正文里的同形文本一律视为伪造并截掉。 */
+export function stripForgedActionFeedback(text: string): { text: string; removed: boolean } {
+  const re = /(?:^|\n)\s*(?:(?:user|用户)\s*[:：]?\s*)?\[动作执行结果\][\s\S]*$/i;
+  const m = re.exec(text);
+  if (!m) return { text, removed: false };
+  return { text: text.slice(0, m.index).trimEnd(), removed: true };
+}
+
+export interface ActionRoundPlan {
+  acts: SbAction[];
+  runnable: SbAction[];
+  blockedWrites: SbAction[];
+  deduped: number;
+}
+
+/** 单轮协议硬门：完整 payload 去重；查询与写操作混发时只运行查询，写操作留给真实回报后的下一轮。 */
+export function planActionRound(parsed: SbAction[]): ActionRoundPlan {
+  const acts: SbAction[] = [];
+  const seen = new Set<string>();
+  let deduped = 0;
+  for (const a of parsed) {
+    const key = actionFingerprint(a);
+    if (seen.has(key)) {
+      deduped++;
+      continue;
+    }
+    seen.add(key);
+    acts.push(a);
+  }
+  const hasQuery = acts.some((a) => (QUERY_ACTIONS as readonly string[]).includes(a.action));
+  const writes = acts.filter((a) => !(QUERY_ACTIONS as readonly string[]).includes(a.action));
+  const blockedWrites = hasQuery && writes.length ? writes : [];
+  return { acts, runnable: blockedWrites.length ? acts.filter((a) => (QUERY_ACTIONS as readonly string[]).includes(a.action)) : acts, blockedWrites, deduped };
+}
 
 /** 从模型回复中解析全部 sb-action 块。宽容：fence 标注可有可无，取第一个 JSON 对象。 */
 export function parseActionBlocks(text: string): SbAction[] {
@@ -297,9 +500,10 @@ async function runCreateTask(app: VaultApi, act: SbAction): Promise<ActionResult
   if (act.priority !== undefined && priority === undefined) ignored.push(`priority=${act.priority}`);
   // due（v0.10.5）：未指定时由 newTaskContent 默认播种当日（用户拍板：新建当天首页可见，未完成次日进逾期属预期）；格式非法不阻塞捕获，忽略并说明
   const due = act.due !== undefined ? String(act.due).trim() : "";
-  if (due && !DUE_RE.test(due)) {
+  if (due && !validDue(due)) {
     ignored.push(`due=${act.due}`);
   }
+  const appliedDue = due && validDue(due) ? due : localNow().date;
   const content = newTaskContent(title, {
     ...(area.link ? { area: area.link } : {}),
     ...(project.link ? { project: project.link } : {}),
@@ -308,7 +512,7 @@ async function runCreateTask(app: VaultApi, act: SbAction): Promise<ActionResult
     ...(source.link ? { source: source.link } : {}),
     ...(owner.link ? { owner: owner.link } : {}),
     ...(priority ? { priority } : {}),
-    ...(due && DUE_RE.test(due) ? { due } : {}),
+    due: appliedDue,
     ...(Array.isArray(act.collaborators) && act.collaborators.length
       ? { collaborators: act.collaborators.map((c) => cleanTag(wikilinkStem(String(c)))).filter(Boolean) }
       : {}),
@@ -321,16 +525,15 @@ async function runCreateTask(app: VaultApi, act: SbAction): Promise<ActionResult
   await ensureDir(app, path);
   await app.vault.create(path, content);
   const note = [
-    ...(ignored.length ? [`忽略不在词表/枚举的字段: ${ignored.join("、")}（area/project/goal/topic 须为库内现有卡名）`] : []),
+    ...(ignored.length ? [`未应用字段: ${ignored.join("、")}（area/project/goal/topic 须为现有卡名；priority/due 须合法）`] : []),
+    ...(source.bad ? ["source 未关联：须为库内唯一卡片的完整文件 stem（含类型 emoji），裸标题、片段或重名均不会落链；可用 write_section 补正文双链"] : []),
     ...(dups.length ? [`词表同名多张无法唯一定位，未自动关联: ${dups.join("；")}`] : []),
   ].map((s) => `\n${s}`).join("");
-  return { ok: true, action: "create_task", kind: "write", message: `已创建: ${link}${note}` };
+  return { ok: true, action: "create_task", kind: "write", message: `已创建: ${link}｜due ${appliedDue}${note}` };
 }
 
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d(-([01]\d|2[0-3]):[0-5]\d)?$/;
-/** due 兼收可选时刻（空格分隔，与 Obsidian datetime 属性同形）：「2026-11-20」或「2026-11-20 17:00」。 */
-const DUE_RE = /^\d{4}-\d{2}-\d{2}( ([01]\d|2[0-3]):[0-5]\d)?$/;
+/** due 兼收可选时刻（空格分隔，与 Obsidian datetime 属性同形）；日历真实性由 validDue 统一校验。 */
 
 /** sessions 列表追加一条（块缺失则新建；条目恒加引号防日期歧义）。任意残值形态先归一成块列表：
  * flow 序列（单行/多行）、标量、>/| 折叠块——这些后面接块条目是非法 YAML，会整卡丢 frontmatter。
@@ -392,7 +595,7 @@ async function runCreateMeeting(app: VaultApi, act: SbAction): Promise<ActionRes
   const title = (act.title ?? "").trim();
   const date = (act.date ?? "").trim();
   const time = (act.time ?? "").trim();
-  if (date && !DATE_RE.test(date)) {
+  if (date && !validDate(date)) {
     return { ok: false, action: "create_meeting", kind: "write", message: "date 须为 YYYY-MM-DD" };
   }
   if (time && !TIME_RE.test(time)) {
@@ -987,7 +1190,23 @@ async function runRenameCard(app: VaultApi, act: SbAction): Promise<ActionResult
   };
 }
 
-async function runCheckinHabit(app: VaultApi, query: string, note?: string): Promise<ActionResult> {
+/** 同日注记更新：空输入不清空；replace 用于纠正/完整重写，append 用于追加活动且按内容幂等。 */
+export function mergeCheckinNote(current: string, incoming: string, mode: "replace" | "append" = "replace"): { text: string; changed: boolean } {
+  const prev = current.trim();
+  const next = incoming.replace(/\s+/g, " ").trim().slice(0, 200);
+  if (!next || prev === next) return { text: prev, changed: false };
+  if (!prev) return { text: next, changed: true };
+  if (mode === "replace") return { text: next, changed: true };
+  if (prev.includes(next)) return { text: prev, changed: false };
+  if (next.includes(prev)) return { text: next, changed: true };
+  return { text: `${prev}；${next}`, changed: true };
+}
+
+async function runCheckinHabit(app: VaultApi, query: string, note?: string, noteMode?: "replace" | "append"): Promise<ActionResult> {
+  if (noteMode !== undefined && noteMode !== "replace" && noteMode !== "append") {
+    return { ok: false, action: "checkin_habit", kind: "write", message: `noteMode 非法「${String(noteMode)}」：只支持 replace/append，未写入` };
+  }
+  const mode = noteMode ?? "replace";
   const hits = app.vault
     .getMarkdownFiles()
     .filter((f) => f.path.startsWith("07 Habits/") && f.basename.includes(query));
@@ -1009,25 +1228,33 @@ async function runCheckinHabit(app: VaultApi, query: string, note?: string): Pro
     parsed.checkin_notes && typeof parsed.checkin_notes === "object" && !Array.isArray(parsed.checkin_notes)
       ? Object.fromEntries(Object.entries(parsed.checkin_notes as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
       : {};
-  const cleanNote = typeof note === "string" ? note.trim().slice(0, 200) : "";
+  const cleanNote = typeof note === "string" ? note.replace(/\s+/g, " ").trim().slice(0, 200) : "";
   const evidence = parsed.evidence === true || parsed.evidence === "true"; // parseFm 标量恒为字符串
+  const commit = async (lines: string[], message: string): Promise<ActionResult> => {
+    const nextText = pre.join("\n") + "\n" + lines.join("") + body;
+    const errs = validateCard(file.path, parseFm(splitFm(nextText).fm));
+    if (errs.length) return { ok: false, action: "checkin_habit", kind: "write", message: `打卡未写入（校验失败）: ${errs.join("；")}` };
+    await app.vault.modify(file, nextText);
+    return { ok: true, action: "checkin_habit", kind: "write", message: `${message}: ${cardLink(file.path, withIcon(parsed, file.basename))}` };
+  };
   if (existing.includes(today)) {
-    if (cleanNote && !notes[today]) {
-      notes[today] = cleanNote;
-      const patched = setCheckinNotes(fm, notes);
-      await app.vault.modify(file, pre.join("\n") + "\n" + patched.join("") + body);
-      return { ok: true, action: "checkin_habit", kind: "write", message: `今日已打卡，已补注记: ${cardLink(file.path, withIcon(parsed, file.basename))}` };
+    const hadNote = Boolean(String(notes[today] ?? "").trim());
+    const merged = mergeCheckinNote(String(notes[today] ?? ""), cleanNote, mode);
+    if (!merged.changed) {
+      const detail = cleanNote ? "打卡与注记均未变更" : "幂等跳过；未提供新注记";
+      return { ok: true, action: "checkin_habit", kind: "write", message: `今日已打卡（${detail}）: ${cardLink(file.path, withIcon(parsed, file.basename))}` };
     }
-    return { ok: true, action: "checkin_habit", kind: "write", message: `今日已打卡（幂等跳过）` };
+    notes[today] = merged.text;
+    const message = hadNote ? (mode === "append" ? "今日已打卡，已合并新注记" : "今日已打卡，已更新注记") : "今日已打卡，已补注记";
+    return commit(setCheckinNotes(fm, notes), message);
   }
   let lines = setCheckins(fm, [...existing, today]);
   if (cleanNote) {
     notes[today] = cleanNote;
     lines = setCheckinNotes(lines, notes);
   }
-  await app.vault.modify(file, pre.join("\n") + "\n" + lines.join("") + body);
   const tail = cleanNote ? "" : evidence ? "（待补注：再说一次「打卡注记 …」即可补上）" : "";
-  return { ok: true, action: "checkin_habit", kind: "write", message: `已打卡 ${today}${tail}: ${cardLink(file.path, withIcon(parsed, file.basename))}` };
+  return commit(lines, `已打卡 ${today}${tail}`);
 }
 
 interface TaskRow {
@@ -1307,16 +1534,42 @@ async function runCreateReport(app: VaultApi, act: SbAction): Promise<ActionResu
   };
 }
 
-async function runEnrichCard(app: VaultApi, act: SbAction): Promise<ActionResult> {
+type EnrichFieldKind = "cardlink" | "url" | "text" | "date" | "progress" | "bool" | "enum";
+const TYPE_FIELD_SPECS: Record<string, Record<string, EnrichFieldKind>> = {
+  task: { source: "cardlink" }, meeting: {}, goal: { progress: "progress", deadline: "date" },
+  project: { progress: "progress", deadline: "date" }, topic: { progress: "progress" },
+  habit: { frequency: "enum", note: "text", evidence: "bool" }, contact: { role: "text", org: "text" },
+  area: { description: "text" }, journal: {},
+};
+const NOTE_FIELD_SPECS: Record<string, Record<string, EnrichFieldKind>> = {
+  clip: { source: "url" }, learning: { source: "text", author: "text" }, knowledge: { source: "cardlink" },
+  blog: { url: "url" }, inspiration: {}, handbook: {},
+};
+const singleLine = (v: unknown): string => String(v ?? "").replace(/[\r\n]+/g, " ").trim();
+
+async function runEnrichCard(app: VaultApi, act: SbAction, exactPath?: string): Promise<ActionResult> {
   const q = (act.query ?? act.title ?? "").trim();
   if (!q) return { ok: false, action: "enrich_card", kind: "write", message: "缺少 query 参数（卡片标题片段）" };
+  const raw = act as unknown as Record<string, unknown>;
+  if (raw.name !== undefined) return { ok: false, action: "enrich_card", kind: "write", message: "改名请用 rename_card（name/title 不在 enrich_card 范围）" };
+  if (raw.date !== undefined) return { ok: false, action: "enrich_card", kind: "write", message: "date 涉及会议卡路径迁移，暂不支持 enrich_card 修改；时刻请用 time 字段" };
+  for (const field of ["type", "subtype", "createdAt", "updatedAt", "completedAt", "pausedAt", "activeSince", "sessions", "checkins", "checkin_notes"]) {
+    if (raw[field] !== undefined) return { ok: false, action: "enrich_card", kind: "write", message: `enrich_card 禁止写入 ${field}（系统管理字段，由动作语义维护）` };
+  }
+  const allowedFields = new Set(["action", "query", "title", "area", "project", "goal", "topic", "priority", "tags", "icon", "status", "time", "due", "owner", "collaborators", "source", "progress", "deadline", "frequency", "note", "evidence", "daily_checklist", "role", "org", "url", "author", "description", "force", "replace", "attendees"]);
+  const unknown = Object.keys(raw).filter((k) => raw[k] !== undefined && !allowedFields.has(k));
+  if (unknown.length) return { ok: false, action: "enrich_card", kind: "write", message: `不支持的属性: ${unknown.join("、")}` };
+  for (const field of ["tags", "collaborators", "attendees", "daily_checklist"]) {
+    if (raw[field] !== undefined && !Array.isArray(raw[field])) return { ok: false, action: "enrich_card", kind: "write", message: `${field} 须为数组` };
+  }
   const all = await loadCards(app);
-  // 命中面：内容目录下、frontmatter 有合法 type 且路径归属一致的卡片；手册等非分诊面排除
+  // 命中面：内容目录下、frontmatter 有合法 type 且路径归属一致；AI 手册和记忆卡走专用动作。
   const typedHit = (r: CardRow) => {
     const t = String(r.fm.type ?? "");
-    return TYPE_ROOTS[t] !== undefined && r.path.startsWith(TYPE_ROOTS[t] + "/") && !r.path.startsWith("05 Notes/Handbook/");
+    const protectedHandbook = r.path.startsWith("05 Notes/Handbook/") && /^📋\s*(?:记忆-|AI 操作手册$)/.test(r.basename);
+    return TYPE_ROOTS[t] !== undefined && r.path.startsWith(TYPE_ROOTS[t] + "/") && !protectedHandbook;
   };
-  const hits = all.filter((r) => r.basename.includes(q) && typedHit(r));
+  const hits = all.filter((r) => (exactPath ? r.path === exactPath : r.basename.includes(q)) && typedHit(r));
   if (hits.length === 0) {
     return { ok: false, action: "enrich_card", kind: "write", message: `未找到匹配「${q}」的卡片` };
   }
@@ -1336,41 +1589,44 @@ async function runEnrichCard(app: VaultApi, act: SbAction): Promise<ActionResult
   const topics = vocabOf("topic");
   const resolve = (raw: string, vocab: string[]): string | null => {
     const stem = wikilinkStem(raw);
-    return vocab.includes(stem) ? stem : null;
+    const exact = vocab.filter((v) => v === stem);
+    if (exact.length) return exact.length === 1 ? exact[0] : null;
+    const plain = vocab.filter((v) => plainName(v) === plainName(stem));
+    return plain.length === 1 ? plain[0] : null;
   };
   // 拒绝时区分「不存在」与「已归档」——归档卡不在词表里，但模型该知道卡在、只是不可引用
   const archivedNote = (t: string, raw: string): string =>
     all.some((r) => String(r.fm.type) === t && r.basename === wikilinkStem(raw) && String(r.fm.archived ?? "") === "true")
       ? "（该卡已归档，不可引用）"
       : "";
-  const planned: Array<{ field: "area" | "project" | "goal" | "topic" | "priority" | "icon" | "status" | "time" | "due" | "owner"; stem: string; value: string }> = [];
+  const planned: Array<{ field: string; stem: string; value: string; link?: boolean; text?: boolean }> = [];
   if (act.area !== undefined) {
     const stem = resolve(act.area, areas);
     if (!stem) {
       return { ok: false, action: "enrich_card", kind: "write", message: `area「${act.area}」不在受控词表${archivedNote("area", act.area)}。现有领域（前 ${areas.length} 个）: ${areas.slice(0, 10).join("、")}${areas.length > 10 ? "…" : ""}` };
     }
-    planned.push({ field: "area", stem, value: `[[${stem}]]` });
+    planned.push({ field: "area", stem, value: `[[${stem}]]`, link: true });
   }
   if (act.project !== undefined) {
     const stem = resolve(act.project, projects);
     if (!stem) {
       return { ok: false, action: "enrich_card", kind: "write", message: `project「${act.project}」不在受控词表${archivedNote("project", act.project)}。现有项目（前 ${projects.length} 个）: ${projects.slice(0, 10).join("、")}${projects.length > 10 ? "…" : ""}` };
     }
-    planned.push({ field: "project", stem, value: `[[${stem}]]` });
+    planned.push({ field: "project", stem, value: `[[${stem}]]`, link: true });
   }
   if (act.goal !== undefined) {
     const stem = resolve(act.goal, goals);
     if (!stem) {
       return { ok: false, action: "enrich_card", kind: "write", message: `goal「${act.goal}」不在受控词表${archivedNote("goal", act.goal)}。现有目标（前 ${goals.length} 个）: ${goals.slice(0, 10).join("、")}${goals.length > 10 ? "…" : ""}` };
     }
-    planned.push({ field: "goal", stem, value: `[[${stem}]]` });
+    planned.push({ field: "goal", stem, value: `[[${stem}]]`, link: true });
   }
   if (act.topic !== undefined) {
     const stem = resolve(act.topic, topics);
     if (!stem) {
       return { ok: false, action: "enrich_card", kind: "write", message: `topic「${act.topic}」不在受控词表${archivedNote("topic", act.topic)}。现有主题（前 ${topics.length} 个）: ${topics.slice(0, 10).join("、")}${topics.length > 10 ? "…" : ""}` };
     }
-    planned.push({ field: "topic", stem, value: `[[${stem}]]` });
+    planned.push({ field: "topic", stem, value: `[[${stem}]]`, link: true });
   }
 
   const original = await app.vault.read(file);
@@ -1421,7 +1677,7 @@ async function runEnrichCard(app: VaultApi, act: SbAction): Promise<ActionResult
     if (type !== "task") {
       return { ok: false, action: "enrich_card", kind: "write", message: `due 字段仅任务卡支持（当前 type=${type || "未知"}）；目标卡用 deadline` };
     }
-    if (!DUE_RE.test(dv)) {
+    if (!validDue(dv)) {
       return { ok: false, action: "enrich_card", kind: "write", message: "due 须为 YYYY-MM-DD（可选 HH:MM，如 2026-11-20 17:00）" };
     }
     planned.push({ field: "due", stem: dv, value: dv });
@@ -1436,21 +1692,70 @@ async function runEnrichCard(app: VaultApi, act: SbAction): Promise<ActionResult
     if (hits.length !== 1) {
       return { ok: false, action: "enrich_card", kind: "write", message: `owner「${act.owner}」不在受控词表。现有联系人（前 ${contacts.length} 个）: ${contacts.slice(0, 10).join("、")}${contacts.length > 10 ? "…" : ""}` };
     }
-    planned.push({ field: "owner", stem: hits[0], value: `[[${hits[0]}]]` });
+    planned.push({ field: "owner", stem: hits[0], value: `[[${hits[0]}]]`, link: true });
+  }
+
+  // v0.10.6 类型专属属性：执行器按真实 type/subtype 决定字段与值域，不靠模型自律。
+  const subtype = String(parsed.subtype ?? "");
+  const specs = type === "note" ? NOTE_FIELD_SPECS[subtype] : TYPE_FIELD_SPECS[type];
+  const scalarInputs: Array<[string, unknown]> = [
+    ["source", act.source], ["progress", act.progress], ["deadline", act.deadline], ["frequency", act.frequency],
+    ["note", act.note], ["evidence", act.evidence], ["role", act.role], ["org", act.org], ["url", act.url],
+    ["author", act.author], ["description", act.description],
+  ];
+  for (const [field, input] of scalarInputs) {
+    if (input === undefined) continue;
+    const kind = specs?.[field];
+    if (!kind) {
+      const supported = Object.keys(specs ?? {});
+      return { ok: false, action: "enrich_card", kind: "write", message: `type=${type === "note" ? `note/${subtype || "未知子类型"}` : type || "未知"} 的卡片不支持 ${field} 字段${supported.length ? `（支持: ${supported.join("/")}）` : ""}` };
+    }
+    if (kind === "cardlink") {
+      const stem = wikilinkStem(String(input));
+      const matches = all.filter((r) => r.basename === stem);
+      if (!matches.length) return { ok: false, action: "enrich_card", kind: "write", message: `${field}「${input}」未命中库内卡片（源材料须为已存在且唯一的卡链接）` };
+      if (matches.length > 1) return { ok: false, action: "enrich_card", kind: "write", message: `${field}「${stem}」同名 ${matches.length} 张，无法唯一解析` };
+      planned.push({ field, stem, value: `[[${stem}]]`, link: true });
+    } else if (kind === "url") {
+      const value = String(input).replace(/[\r\n]+/g, "").trim();
+      if (!value || !/^https?:\/\/\S+$/.test(value)) return { ok: false, action: "enrich_card", kind: "write", message: `${field} 须为 http(s) URL（如 https://example.com/a）` };
+      planned.push({ field, stem: value, value, text: true });
+    } else if (kind === "text") {
+      const value = singleLine(input);
+      if (!value) return { ok: false, action: "enrich_card", kind: "write", message: `${field} 值不能为空` };
+      planned.push({ field, stem: value, value, text: true });
+    } else if (kind === "date") {
+      const value = String(input).trim();
+      if (!validDate(value)) return { ok: false, action: "enrich_card", kind: "write", message: `${field} 须为真实存在的 YYYY-MM-DD 日期` };
+      planned.push({ field, stem: value, value });
+    } else if (kind === "progress") {
+      const value = typeof input === "number" ? input : typeof input === "string" && input.trim() ? Number(input.trim()) : NaN;
+      if (!Number.isInteger(value) || value < 0 || value > 100) return { ok: false, action: "enrich_card", kind: "write", message: `${field} 须为 0–100 的整数` };
+      planned.push({ field, stem: String(value), value: String(value) });
+    } else if (kind === "bool") {
+      if (input !== true && input !== false && String(input) !== "true" && String(input) !== "false") return { ok: false, action: "enrich_card", kind: "write", message: `${field} 须为布尔值（true/false）` };
+      const value = input === true || input === "true" ? "true" : "false";
+      planned.push({ field, stem: value, value });
+    } else if (kind === "enum") {
+      const allowed = ENUMS[type]?.[field] ?? [];
+      const value = String(input).trim();
+      if (!allowed.includes(value)) return { ok: false, action: "enrich_card", kind: "write", message: `${field}=${value} 不在枚举 ${allowed.join("/")}` };
+      planned.push({ field, stem: value, value });
+    }
   }
 
   const force = act.force === true;
   const changes: string[] = [];
   const skipped: string[] = [];
   let lines = fm;
-  for (const { field, stem, value } of planned) {
-    const cur = field === "area" || field === "project" || field === "goal" || field === "topic" || field === "owner" ? wikilinkStem(parsed[field]) : String(parsed[field] ?? "").trim();
+  for (const { field, stem, value, link, text } of planned) {
+    const cur = link ? wikilinkStem(parsed[field]) : String(parsed[field] ?? "").trim();
     if (cur === stem) continue;
     if (cur && !force) {
       skipped.push(`${field}=${cur} 已有值，保留（未要求覆盖）`);
       continue;
     }
-    lines = setField(lines, field, yamlScalar(value));
+    lines = setField(lines, field, text ? JSON.stringify(value) : yamlScalar(value));
     changes.push(`${field}: ${cur || "∅"} → ${value}`);
   }
   // 任务状态语义联动：status 实际变更时——done 自动补 completedAt（契约必填，精确到分钟），
@@ -1506,8 +1811,8 @@ async function runEnrichCard(app: VaultApi, act: SbAction): Promise<ActionResult
       tagsChanged = true;
     }
   }
-  // 参与人（v0.10.4，GTD 协作面）：合并去重（人名保留大小写，wikilink 写法归一成人名）
-  if (Array.isArray(act.collaborators) && act.collaborators.length) {
+  // 参与人/参会人/习惯清单：默认合并去重；只有显式 replace:true 才允许替换（含清空）。
+  if (Array.isArray(act.collaborators) && (act.collaborators.length || act.replace === true)) {
     if (type !== "task") {
       return { ok: false, action: "enrich_card", kind: "write", message: `collaborators 字段仅任务卡支持（当前 type=${type || "未知"}）` };
     }
@@ -1516,11 +1821,25 @@ async function runEnrichCard(app: VaultApi, act: SbAction): Promise<ActionResult
       : parsed.collaborators
         ? [String(parsed.collaborators)]
         : [];
-    const incoming = act.collaborators.map((c) => cleanTag(wikilinkStem(String(c)))).filter(Boolean);
-    const merged = [...new Set([...cur, ...incoming])];
+    const incoming = act.collaborators.map((c) => singleLine(wikilinkStem(String(c)))).filter(Boolean);
+    const merged = [...new Set(act.replace === true ? incoming : [...cur, ...incoming])];
     if (merged.length !== cur.length || merged.some((c, i) => c !== cur[i])) {
-      lines = setTags(lines, merged, "collaborators");
+      lines = setStringList(lines, "collaborators", merged);
       changes.push(`collaborators: ${cur.join(",")} → ${merged.join(",")}`);
+      tagsChanged = true;
+    }
+  }
+  const typedLists: Array<[string, "meeting" | "habit", string[]]> = [];
+  if (Array.isArray(act.attendees) && (act.attendees.length || act.replace === true)) typedLists.push(["attendees", "meeting", act.attendees.map(String)]);
+  if (Array.isArray(act.daily_checklist) && (act.daily_checklist.length || act.replace === true)) typedLists.push(["daily_checklist", "habit", act.daily_checklist.map(String)]);
+  for (const [field, expectedType, incomingRaw] of typedLists) {
+    if (type !== expectedType) return { ok: false, action: "enrich_card", kind: "write", message: `${field} 字段仅${expectedType === "meeting" ? "会议" : "习惯"}卡支持（当前 type=${type || "未知"}）` };
+    const cur = Array.isArray(parsed[field]) ? (parsed[field] as unknown[]).map(String) : parsed[field] ? [String(parsed[field])] : [];
+    const incoming = incomingRaw.map(singleLine).filter(Boolean);
+    const merged = [...new Set(act.replace === true ? incoming : [...cur, ...incoming])];
+    if (merged.length !== cur.length || merged.some((v, i) => v !== cur[i])) {
+      lines = setStringList(lines, field, merged);
+      changes.push(`${field}: ${cur.join(",")} → ${merged.join(",")}`);
       tagsChanged = true;
     }
   }
@@ -1789,6 +2108,35 @@ export async function typeMemorySection(app: VaultApi, type: string): Promise<st
   return `# ${label}记忆（用户口径与历史教训，操作${label}类卡时遵守）\n${tail.map((e) => `- ${e}`).join("\n")}`;
 }
 
+/** create_card + properties：先建模板卡，再以真实路径走 enrich 的同一套受控校验。
+ * 属性失败时保留 createdPath 并明确报告“卡已建、属性未全设”，重试不会覆盖已有卡。 */
+async function runCreateCardWithProperties(app: VaultApi, act: SbAction, ctx?: ActionContext): Promise<ActionResult> {
+  const properties = act.properties;
+  if (properties !== undefined && (!properties || typeof properties !== "object" || Array.isArray(properties))) {
+    return { ok: false, action: "create_card", kind: "write", message: "properties 须为属性对象" };
+  }
+  const props = properties ?? {};
+  const allowed = new Set(["area", "project", "goal", "topic", "priority", "tags", "icon", "status", "source", "progress", "deadline", "frequency", "note", "evidence", "daily_checklist", "role", "org", "url", "author", "description"]);
+  const unknown = Object.keys(props).filter((k) => !allowed.has(k));
+  if (unknown.length) return { ok: false, action: "create_card", kind: "write", message: `不支持的创建属性: ${unknown.join("、")}` };
+  for (const field of ["tags", "daily_checklist"]) {
+    if (props[field] !== undefined && !Array.isArray(props[field])) return { ok: false, action: "create_card", kind: "write", message: `${field} 须为数组` };
+  }
+  const created = await runCreateCard(app, act, ctx);
+  if (!created.ok || !Object.keys(props).length) return created;
+  if (!created.createdPath) return { ...created, message: `${created.message}\n属性未应用于已有卡片；如需补空字段请用 enrich_card，覆盖须显式 force:true` };
+  try {
+    const enriched = await runEnrichCard(app, { ...props, action: "enrich_card", query: act.title, force: true } as SbAction, created.createdPath);
+    return {
+      ...created,
+      ok: enriched.ok,
+      message: `${created.message}\n${enriched.ok ? "属性设置" : "属性设置失败"}: ${enriched.message}${enriched.ok ? "" : "\n卡片已保留；请按失败原因用 enrich_card 补写（覆盖模板默认值需 force:true），不要重复建卡"}`,
+    };
+  } catch (e) {
+    return { ...created, ok: false, message: `${created.message}\n属性设置失败: ${(e as Error).message}\n卡片已保留；请用 enrich_card 补写，不要重复建卡` };
+  }
+}
+
 export async function runAction(app: VaultApi, act: SbAction, ctx?: ActionContext): Promise<ActionResult> {
   const kind: "write" | "query" = (QUERY_ACTIONS as readonly string[]).includes(act.action) ? "query" : "write";
   try {
@@ -1799,6 +2147,7 @@ export async function runAction(app: VaultApi, act: SbAction, ctx?: ActionContex
     if (act.action === "today_brief") return await runTodayBrief(app);
     if (act.action === "period_brief") return await runPeriodBrief(app, act);
     if (act.action === "create_report") return await runCreateReport(app, act);
+    if (act.action === "create_card") return await runCreateCardWithProperties(app, act, ctx);
     if (act.action === "enrich_card") return await runEnrichCard(app, act);
     if (act.action === "write_section") return await runWriteSection(app, act);
     if (act.action === "log_session") return await runLogSession(app, act);
@@ -1812,7 +2161,7 @@ export async function runAction(app: VaultApi, act: SbAction, ctx?: ActionContex
     if (act.action === "create_task") return await runCreateTask(app, act);
     if (act.action === "create_meeting") return await runCreateMeeting(app, act);
     if (act.action === "complete_task") return await runCompleteTask(app, title);
-    if (act.action === "checkin_habit") return await runCheckinHabit(app, title, act.note);
+    if (act.action === "checkin_habit") return await runCheckinHabit(app, title, act.note, act.noteMode);
     return { ok: false, action: act.action, kind, message: `未知动作 ${act.action}` };
   } catch (e) {
     return { ok: false, action: act.action, kind, message: `执行异常: ${(e as Error).message}` };

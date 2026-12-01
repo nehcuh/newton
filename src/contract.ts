@@ -24,13 +24,15 @@ export const ENUMS: Record<string, Record<string, string[]>> = {
   project: { status: ["planning", "active", "done", "archived"], priority: ["high", "medium", "low"] },
   area: { status: ["active", "dormant"] },
   goal: { status: ["active", "completed", "abandoned"] },
+  topic: { status: ["active", "done", "archived"] },
+  habit: { frequency: ["daily", "weekly"] },
   journal: { subtype: ["daily", "weekly", "monthly"] },
 };
 
 /** note 类型按 subtype 细分的枚举（validator 的 NOTE_SPEC.subtype_enums 同源镜像）。 */
 export const SUBTYPE_ENUMS: Record<string, Record<string, string[]>> = {
   clip: { status: ["inbox", "processing", "archived"] },
-  inspiration: { status: ["spark", "developing", "planned", "archived"] },
+  inspiration: { status: ["spark", "developing", "live", "planned", "archived"] },
   knowledge: { status: ["active", "superseded", "archived"] },
   blog: { status: ["draft", "published"] },
   learning: { status: ["reading", "done", "archived"] },
@@ -60,6 +62,20 @@ export function validStamp(s: string): boolean {
   const [hh, mm] = t.split(":").map(Number);
   const dt = new Date(y, m - 1, dd, hh, mm);
   return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === dd && dt.getHours() === hh && dt.getMinutes() === mm;
+}
+
+/** YYYY-MM-DD 必须真实存在；2027-02-29 这类正则合法但日历非法的值同样拒绝。 */
+export function validDate(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const [y, m, dd] = s.split("-").map(Number);
+  // 纯日期不依赖本地 00:00：部分时区 DST 在午夜跳变，真实日期也可能没有 00:00。
+  const dt = new Date(Date.UTC(y, m - 1, dd));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === dd;
+}
+
+/** 任务真截止：日期或带时刻的本地时间，均校验真实日历。 */
+export function validDue(s: string): boolean {
+  return s.includes(" ") ? validStamp(s) : validDate(s);
 }
 
 /** sessions 条目时长（分钟）；格式或日历非法返回 0。 */
@@ -99,7 +115,14 @@ export function splitFm(text: string): { pre: string[]; fm: string[]; body: stri
 /** 轻量 frontmatter 解析：标量 / 引号标量 / 行内数组 / 块列表。够用于本契约。 */
 export function parseFm(fmLines: string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  const unquote = (s: string) => s.replace(/^["'](.*)["']$/, "$1");
+  const unquote = (s: string): string => {
+    const t = s.trim();
+    if (t.startsWith('"') && t.endsWith('"')) {
+      try { return JSON.parse(t) as string; } catch { return t.slice(1, -1); }
+    }
+    if (t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1).replace(/''/g, "'");
+    return t;
+  };
   for (const rawLine of fmLines) {
     const raw = rawLine.replace(/\n$/, "");
     const m = raw.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
@@ -166,6 +189,23 @@ export function setTags(fmLines: string[], tags: string[], field = "tags"): stri
   if (out.length && !out[out.length - 1].endsWith("\n")) out[out.length - 1] += "\n";
   out.push(line);
   return out;
+}
+
+export function setStringList(fmLines: string[], field: string, values: string[]): string[] {
+  // 人名/清单不是 tags：保留冒号、逗号等原始字符，统一用块列表避免行内数组歧义。
+  const clean = values.map((v) => String(v).replace(/[\r\n]+/g, " ").trim()).filter(Boolean);
+  const block = [`${field}:\n`, ...clean.map((v) => `  - ${JSON.stringify(v)}\n`)];
+  const out = [...fmLines];
+  for (let i = 0; i < out.length; i++) {
+    if (new RegExp(`^${field}:`).test(out[i])) {
+      let j = i + 1;
+      while (j < out.length && /^\s*-\s/.test(out[j])) j++;
+      out.splice(i, j - i, ...block);
+      return out;
+    }
+  }
+  if (out.length && !out[out.length - 1].endsWith("\n")) out[out.length - 1] += "\n";
+  return out.concat(block);
 }
 
 export function setCheckins(fmLines: string[], dates: string[]): string[] {
@@ -254,6 +294,12 @@ export function validateCard(path: string, fm: Record<string, unknown>): string[
         errs.push(`${f}=${v} 不在枚举 ${allowed.join("/")}`);
       }
     }
+  }
+  if (t === "meeting" && fm.date && !validDate(String(fm.date))) {
+    errs.push(`date=${fm.date} 须为真实存在的 YYYY-MM-DD`);
+  }
+  if (t === "task" && fm.due && !validDue(String(fm.due))) {
+    errs.push(`due=${fm.due} 须为真实存在的 YYYY-MM-DD 或 YYYY-MM-DD HH:MM`);
   }
   if (t === "task" && String(fm.status) === "done" && !fm.completedAt) {
     errs.push("status=done 缺 completedAt");

@@ -6,7 +6,7 @@ Newton（牛顿）是 [SecondBrain](https://github.com/nehcuh/SecondBrain) 卡�
 
 | 能力 | 说明 |
 |------|------|
-| 💬 对话式操作 | 记待办 / 完成任务 / 改属性 / 习惯打卡 / 全库搜索，动作块执行、幂等可回滚（git） |
+| 💬 对话式操作 | 模板建卡 / 记待办 / 完成任务 / 改属性 / 习惯打卡 / 全库搜索，动作块执行、幂等可回滚（git） |
 | 🛡️ 契约校验 | 写入前过卡片契约（枚举 / 路径 / 受控词表 / 断链检查），坏数据当场拒绝 |
 | 🧭 长任务执行 | 多步任务先发计划再逐轮执行，清单打勾以工具结果为准，预算断路、可中断续跑 |
 | ⚡ 快速捕获 | 弹窗标题即建卡（支持语音听写），属性留给 AI 分诊补全；新建默认 due=当日 |
@@ -48,6 +48,7 @@ cd newton && npm install && npm run build   # 产物 main.js
 ```bash
 npm install
 npm run typecheck   # tsc --noEmit
+npm test            # 契约/动作屏障/模板建卡/会话清理/沉淀幂等等回归测试
 npm run build       # esbuild → main.js
 ```
 

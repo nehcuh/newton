@@ -1,7 +1,7 @@
 import { App, ItemView, MarkdownRenderer, Modal, Notice, TFile, WorkspaceLeaf } from "obsidian";
 import manifest from "../manifest.json";
 import { chat, ChatMessage } from "./llm";
-import { ActionResult, actionCardType, loadVocab, parseActionBlocks, runAction, QUERY_ACTIONS, SbAction, typeMemorySection, vocabSection } from "./actions";
+import { ActionResult, actionCardType, actionFingerprint, loadVocab, parseActionBlocks, planActionRound, runAction, QUERY_ACTIONS, SbAction, stripForgedActionFeedback, typeMemorySection, vocabSection } from "./actions";
 import { startDictation, type Dictation } from "./voice";
 import { setLucideIcon } from "./icons";
 import { fileToAttachment, humanSize, stripAttachment, type Attachment } from "./attachments";
@@ -10,6 +10,7 @@ import { evaluateCompletion } from "./completion";
 import { armLoop, rearmLoop, loopBudgetExceeded, sanitizeTaskState, STALL_ROUNDS, type TaskLoopState } from "./loopstate";
 import { parsePlanBlock, parseDoneClaim, looksLikeBrokenPlan, buildTaskSystemAddendum, type PlanStep } from "./taskmode";
 import { contentFingerprint } from "./digest";
+import { localNow } from "./contract";
 import { formatWorkspaceContext } from "./wscontext";
 import { SlotPool } from "./pool";
 import type { NewtonLLM } from "./types";
@@ -20,7 +21,7 @@ export const CHAT_VIEW_TYPE = "newton-chat";
 
 const ACTION_FEEDBACK_MARK = "[动作执行结果]";
 
-/** 动作结果里带回的库内附件（read_attachment）——挂到回喂消息上随下一轮进多模态输入。 */
+/** 汇总反馈携带同批附件；windowed 会去掉逐结果反馈里的重复副本，保证批量读取不丢早先附件。 */
 function resultAttachments(results: ActionResult[]): Attachment[] | undefined {
   const atts = results.map((r) => r.attachment).filter((a): a is Attachment => !!a);
   return atts.length ? atts : undefined;
@@ -37,12 +38,14 @@ const SYSTEM_BASE = `你是 SecondBrain 知识库的 AI 助手 Newton（牛顿�
 领域判断准则（三测）：领域 = 持续经营的责任，须同时过三关——① 无终点：有终点线的是项目；② 有后果：荒废三个月有真实代价，没有后果的是兴趣，属主题而非领域；③ 是角色：能填进「我是自己人生中____的____」。给卡片选 area 时只在词表领域中选；学习型兴趣主题（某技术/方法论/语言）不是领域，用户提及时带 topic 关联词表中的现有主题卡（05 Notes/Topics），不要建议新建领域。
 
 写操作（用户明确要求时必须发动作块，禁止只口头答应"已记下"）：
-- create_task —— 新建待办，title 必填（短语化标题）；标题语义能明确对应词表中的领域/项目/目标/主题时，直接带上可选 area/project/goal/topic（及 priority/tags）——捕获即分诊、双链当场建立；任务从某张卡片派生时带 source（库内卡完整名，如从阅读材料派生的练习）；due 不用主动带——执行器默认播种当日（新建当天首页可见，当天没做完次日进逾期属预期口径），只有用户说了别的截止时间才带 due（YYYY-MM-DD，可选 HH:MM）；用户说交给谁/让谁负责/等谁回复时带 owner（👤 联系人卡名，须在词表，可不带 👤 前缀只说人名）——owner 非空即「等待中」，due 顺手记约定回收日（逾期 = 催办时机）；「我和谁一起做」类共同完成带 collaborators（人名数组）；语义不明确就留空待夜间分诊，不要猜
+- create_card —— 按现有模板新建卡片。title 必填，type 为 goal/area/project/habit/contact/topic/note；note 还须带 subtype: blog/clip/inspiration/knowledge/learning/handbook，goal 还须带 level: annual/quarterly/monthly/longterm，可带 date: YYYY-MM-DD 指定目标所属周期。任务、会议和日记仍用各自的专用动作。基于当前文件建卡带 from_current:true；创建后打开带 open:true。可用 properties 对象传入 enrich_card 支持的创建属性，如 {"action":"create_card","type":"project","title":"项目A","properties":{"status":"active","progress":35}}；同路径已有卡不覆盖，也不会把 properties 应用到已有卡。若卡片已创建但属性设置失败，按回报用 enrich_card 补写，不要重复建卡
+- create_task —— 新建待办，title 必填（短语化标题）；标题语义能明确对应词表中的领域/项目/目标/主题时，直接带上可选 area/project/goal/topic（及 priority/tags）——捕获即分诊、双链当场建立；任务从某张卡片派生时带 source（必须是库内唯一卡片的完整文件 stem，含类型 emoji；裸标题/片段会被忽略，不确定先 search_cards）；due 不用主动带——执行器默认播种当日（新建当天首页可见，当天没做完次日进逾期属预期口径），只有用户说了别的截止时间才带 due（YYYY-MM-DD，可选 HH:MM）；**用户只说“某月”“改天”等模糊未来时间时先追问，不得猜月末或拿占位日期充当真 due**；用户说交给谁/让谁负责/等谁回复时带 owner（👤 联系人卡名，须在词表，可不带 👤 前缀只说人名）——owner 非空即「等待中」，due 顺手记约定回收日（逾期 = 催办时机）；「我和谁一起做」类共同完成带 collaborators（人名数组）；语义不明确就留空待夜间分诊，不要猜
 - create_meeting —— 新建会议卡，title 必填；可选 date（YYYY-MM-DD，默认今天）、time（HH:MM 或 HH:MM-HH:MM）、attendees（参会人名数组）、area/project/topic（须为词表卡名）。用户说约个会/安排会议/记录碰面/下周和谁聊时用；会后行动项用 create_task 带 source 双链会议卡
 - complete_task —— 完成任务，title 为任务标题片段（须唯一定位一张卡）；有进行中的投入段会自动结算成 sessions 记录
 - log_session —— 补录任务投入时段，query 定位任务，start/end 为 YYYY-MM-DD HH:MM（如 "2026-11-19 14:00"）；用户说「我两点到三点半在做 X」「昨天上午花了两小时弄 Y」时用它；时间必须是用户明说的，没说清就问，禁止猜测；单段不超过 24 小时，超长让用户拆分
-- checkin_habit —— 习惯打卡，title 为习惯名片段，可选 note「这次做了/看了什么」（≤200 字，如阅读了哪篇文章）；用户主动描述内容时带上 note，说「打卡注记 …」且当日已打卡时同样用 note 补记
+- checkin_habit —— 习惯打卡，title 为习惯名片段，可选 note「这次做了/看了什么」（≤200 字，如阅读了哪篇文章）；用户主动描述内容时带上 note，说「打卡注记 …」且当日已打卡时同样用 note 补记。已有注记收到不同 note 时必须更新而不是跳过：noteMode="replace"（默认，纠正或给出完整新注记）或 "append"（用户明确说追加/再记一场时合并）；空 note 不清空旧值，也禁止把昨天/此前请求自动并入今天的 note
 - enrich_card —— 分诊补全与属性更新，query 定位一张卡，可选 area/project/goal/topic/priority/tags/icon/status/time/due/owner/collaborators；area/project/goal/topic 必须是现有领域/项目/目标/主题卡名（执行器强制受控词表）；owner 仅任务卡、须为现有 👤 联系人卡名，可不带 👤 前缀只说人名（委托出去才填——「这事交给 X」「等 X 弄完」时用它，非空即等待中，due 顺手改约定回收日）；collaborators 仅任务卡（人名数组，合并去重，「我和 X 共同完成」时用）；status 按卡片类型枚举校验（任务 todo/in-progress/paused/done、会议 scheduled/done/cancelled、项目 planning/active/done/archived 等），任务改 done 自动补 completedAt（精确到分钟）、重新打开自动清除；任务状态流转自动记投入：「开始做 X」→ status=in-progress（自动盖 activeSince 开始计时）、「这事先放放」→ status=paused（自动结算投入段进 sessions、记 pausedAt，不再计逾期）、「继续做 X」→ status=in-progress（自动清 pausedAt、重开计时）、「X 做完了」→ complete_task 或 done（结算投入+completedAt）；事后补时段用 log_session；time 仅会议卡（HH:MM 或 HH:MM-HH:MM，如会议结束改「09:15-10:20」；会议结束时主动向用户确认实际结束时间，把 time 更新为区间后再改 done，勿凭猜测填）；due 仅任务卡（YYYY-MM-DD 或 YYYY-MM-DD HH:MM，延期/改截止日用它；当天带时刻的真死线用带时刻格式）；icon 为单个与卡片内容相关的 emoji（勿用类型标记 📂🚀🎯📓💡📌📎）。只补空字段、非空不覆盖（更新已有值须显式 force:true）。用户说「整理收件箱」时：先 list_inbox 列清单，再逐张补归属并汇报变更（批量分诊一轮可发多个 enrich_card 块）；用户说「会议结束了改成已完成」「这事延期到 12 月」等属性变更时也用它（带 force）
+- enrich_card 的类型专属属性：会议 attendees（人名数组）；目标/项目 progress（0–100 整数）和 deadline（YYYY-MM-DD），主题 progress；习惯 frequency（daily/weekly）、note、evidence（布尔）、daily_checklist（字符串数组）；联系人 role/org；领域 description；博客 url；学习笔记 source/author；剪藏 source（HTTP(S) URL）；任务和知识卡 source（已存在且唯一的卡名）。attendees/collaborators/daily_checklist 默认合并，明确要求替换才带 replace:true。修改名称用 rename_card；会议 date 涉及路径，不能用 enrich_card 修改。不要直接写类型、创建时间、状态机字段或打卡记录
 - write_section —— 往指定卡正文追加行，query 定位卡片，section 为节名（描述/行动步骤/决议/讨论记录/地点等），lines 为字符串数组（每行 ≤200 字、一次 ≤8 行，行动项用「- [ ] 」开头）；节不存在则在尾部新建，相同行自动跳过；不改已有内容、不碰 frontmatter。用户让你把意见/结论/步骤/地点写进卡片时用它，不要让用户手动粘贴
 - save_attachment —— 把用户在对话里贴入的文件（图/PDF/文本）存为卡片附件：query 定位卡片，name 为会话里贴过的附件文件名（仅一个附件且未指名时自动选它），可选 section（默认「附件」节）。文件落卡片就近 _assets/ 目录并在正文插入 ![[嵌入]]；同名不同内容自动加后缀不覆盖。用户贴图后说「存到 X 卡上」「把这张截图挂到任务里」时用它
 - read_attachment —— 读卡片挂的附件进对话：query 定位卡片，name 省略时列出该卡全部附件，指定时读取（图/PDF/文本）后内容会随附件通道回喂给你。用户问「看看 X 卡上那张图/PDF 里是什么」时先列后读，基于真实内容回答
@@ -56,7 +59,7 @@ const SYSTEM_BASE = `你是 SecondBrain 知识库的 AI 助手 Newton（牛顿�
 
 查询操作（凡涉及数量/统计/清单/查找的问题，必须先发查询动作块，用回报的真实数据回答，禁止编造数字）：
 - count_tasks —— 任务统计（开放/逾期/待分诊/等待中/已完成）
-- list_tasks —— 任务清单，可选 scope: "open"|"overdue"|"waiting"|"done"|"all"（waiting = 委托出去等回收的），可选 filter: 标题关键词
+- list_tasks —— 任务清单，可选 scope: "open"|"overdue"|"waiting"|"done"|"all"（open 是查询范围 = status 为 todo/in-progress 的开放任务，**不是可写入的 status 枚举**；waiting = 委托出去等回收的），可选 filter: 标题关键词。任务合法 status 只有 todo/in-progress/paused/done，禁止建议或写入 status=open
 - search_cards —— 全库搜卡片，query 必填（文件名+正文匹配）
 - list_inbox —— 待分诊清单（无 area/project/topic 关联的开放任务/会议卡 + 剪藏/灵感中无归属卡）
 - today_brief —— 今日简报（到期/逾期/今日完成与投入/今日会议/习惯打卡状态）
@@ -68,6 +71,8 @@ const SYSTEM_BASE = `你是 SecondBrain 知识库的 AI 助手 Newton（牛顿�
 1. 独立 fenced code block，语言标注 sb-action，内容是单个 JSON 对象
 2. 块内不要注释、不要多余文字、不要嵌套代码块
 3. 每轮最多一个动作块（长任务模式内除外——批量操作可一轮多块）
+4. 动作块所在回复生成于执行之前：只能说「准备/即将执行」，禁止提前宣称「已创建/已完成/已写入」；结果回喂后才能确认成功或失败
+5. 查询与其依赖的写操作必须分轮：先只发查询，等系统真实回报后再决定写什么。禁止在同一轮混发查询和写动作，禁止自行生成 user/[动作执行结果] 等系统回报文本
 
 长任务模式（用户要求多步执行、盘点、批量整理类任务时使用）：先发计划块，系统接受后进入逐轮自动执行。
 \`\`\`sb-plan
@@ -75,7 +80,7 @@ const SYSTEM_BASE = `你是 SecondBrain 知识库的 AI 助手 Newton（牛顿�
 \`\`\`
 sb-plan 规则：
 1. steps 2–8 条，text ≤60 字，是可验证的动作步骤而非愿望
-2. tool 填该步骤对应的动作名（上述十九个动作之一）；绑定后该步骤只能由该动作执行成功打勾
+2. tool 填该步骤对应的动作名（上述合法动作之一）；绑定后该步骤只能由该动作执行成功打勾
 3. 无对应动作的步骤（如"整理成清单""写总结"）不填 tool；完成后把成果写进回复，并在 sb-done 中一并声明该步骤 id
 4. 计划接受后系统逐轮执行：每轮发出必要的动作块（可多个），系统执行、回喂结果并给步骤打勾
 5. 全部步骤打勾（无绑定动作的步骤随声明勾掉）后发完成声明，items 引用已打勾或无绑定动作的步骤 id：
@@ -578,7 +583,10 @@ export class ChatView extends ItemView {
       }
     }
     const ctx = formatWorkspaceContext({ openPaths, activePath: active?.path ?? null, excerpt });
-    return ctx ? `${sys}\n\n${ctx}` : sys;
+    const now = localNow();
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "设备本地时区";
+    const timeCtx = `【当前本地时间】${now.date} ${now.time}（${zone}）。今天/明天/昨天及带时刻 due 一律以此计算，不得凭感觉或历史消息猜日期。`;
+    return `${sys}\n\n${timeCtx}${ctx ? `\n\n${ctx}` : ""}`;
   }
 
   /**
@@ -589,35 +597,59 @@ export class ChatView extends ItemView {
   private async execRound(
     log: HTMLElement,
     sys: string
-  ): Promise<{ reply: string; acts: SbAction[]; results: ActionResult[]; malformed: boolean }> {
+  ): Promise<{ reply: string; acts: SbAction[]; results: ActionResult[]; malformed: boolean; blockedWrites: SbAction[]; deduped: number }> {
     // 附件省 token 策略（移植自 cmspark hydrate）：只带最近 6 条消息的附件
     // base64，更早的降级为 [附件已省略] 文本占位
-    const windowed = () =>
-      this.messages.slice(-12).map((mm, i, arr) =>
-        i >= arr.length - 6 || !mm.attachments?.length
-          ? mm
-          : { ...mm, attachments: mm.attachments.map(stripAttachment) }
-      );
+    // 附件按“最近 6 条带附件消息”保留，而不是最近 6 条总消息；逐动作反馈与汇总中的同名附件只保留最新一份。
+    const windowed = () => {
+      let attachmentMessages = 0;
+      const seen = new Set<string>();
+      return this.messages.slice(-12).reverse().map((mm) => {
+        if (!mm.attachments?.length) return mm;
+        const keepMessage = attachmentMessages++ < 6;
+        const attachments = mm.attachments.map((a) => {
+          const key = `${a.source ?? "user"}:${a.name}:${a.bytes}`;
+          if (!keepMessage || seen.has(key)) return stripAttachment(a);
+          seen.add(key);
+          return a;
+        });
+        return { ...mm, attachments };
+      }).reverse();
+    };
+    // from_current 必须与本轮注入给模型的活动文件一致；生成期间用户切换页面不改变本轮来源。
+    const requestActivePath = this.app.workspace.getActiveFile()?.path ?? null;
     const loading = this.addLoading(log);
-    let reply: string;
+    let rawReply: string;
     try {
-      reply = await chat(this.llm.cfg, await this.withWorkspace(sys), windowed());
+      rawReply = await chat(this.llm.cfg, await this.withWorkspace(sys), windowed());
     } finally {
       loading.remove();
     }
+    const cleaned = stripForgedActionFeedback(rawReply);
+    const reply = cleaned.text;
     this.messages.push({ role: "assistant", content: reply, ts: Date.now() });
     this.renderMessage(log, this.messages.length - 1);
+    if (cleaned.removed) {
+      this.pushFeedback(log, "已移除助手正文伪造的 [动作执行结果]；真实结果只能由系统追加。请后续仅以系统回报为依据。");
+      this.persistSession();
+    }
 
-    const acts = parseActionBlocks(reply);
+    const parsedActs = parseActionBlocks(reply);
+    const round = planActionRound(parsedActs);
+    const { acts, deduped, blockedWrites, runnable } = round;
+    if (deduped) {
+      this.pushFeedback(log, `同轮发现 ${deduped} 个完全相同的重复动作块，已去重且未重复执行。`);
+      this.persistSession();
+    }
     const malformed = acts.length === 0 && this.looksLikeBrokenAction(reply);
     if (malformed) {
       this.pushFeedback(
         log,
         "动作块解析失败：必须是独立代码块（```sb-action），内容为单个 JSON 对象 {\"action\":...,\"title\":...}，不要加注释。请重新发出正确的动作块。"
       );
-      return { reply, acts, results: [], malformed: true };
+      return { reply, acts, results: [], malformed: true, blockedWrites: [], deduped };
     }
-    if (acts.length === 0) return { reply, acts, results: [], malformed: false };
+    if (acts.length === 0) return { reply, acts, results: [], malformed: false, blockedWrites: [], deduped };
 
     // 会话附件快照（save_attachment 数据源）：用户贴入的永远压过动作读回的同名文件，
     // 读回（vault 来源）只补缺名；两趟收集均就近取最新，仍持有内容的才收，上限 12
@@ -632,34 +664,55 @@ export class ChatView extends ItemView {
     };
     collect(false);
     collect(true);
-    const actCtx = { attachments: [...convAtts.values()] };
+    const actCtx = { attachments: [...convAtts.values()], activePath: requestActivePath };
     const inflight = new Map<SbAction, Promise<ActionResult>>();
-    const actKey = (a: SbAction) =>
-      `${a.action}:${a.query ?? ""}:${a.title ?? ""}:${a.filter ?? ""}:${a.scope ?? ""}:${a.name ?? ""}:${a.section ?? ""}:${a.type ?? ""}`;
-    for (const a of acts) {
+    for (const a of runnable) {
       if ((QUERY_ACTIONS as readonly string[]).includes(a.action)) {
-        inflight.set(a, newtonPool.run(actKey(a), () => runAction(this.app, a, actCtx)));
+        inflight.set(a, newtonPool.run(actionFingerprint(a), () => runAction(this.app, a, actCtx)));
       }
     }
-    // 同轮重复的 query 块只执行一次：共享执行不共享证据，防一次执行给多条步骤打勾
     const results: ActionResult[] = [];
-    const seenQuery = new Set<string>();
-    for (const a of acts) {
-      const isQuery = (QUERY_ACTIONS as readonly string[]).includes(a.action);
-      if (isQuery) {
-        const k = actKey(a);
-        if (seenQuery.has(k)) continue;
-        seenQuery.add(k);
-      }
+    for (const a of runnable) {
       const pending = inflight.get(a);
       const r = pending ? await pending : await runAction(this.app, a, actCtx);
+      if (r.ok && r.openPath) {
+        try {
+          if (!(this.app.vault.getAbstractFileByPath(r.openPath) instanceof TFile)) throw new Error("文件不存在");
+          await this.app.workspace.openLinkText(r.openPath, "", false);
+          r.message += "\n已打开卡片";
+        } catch (e) {
+          r.ok = false;
+          r.message += `\n打开失败: ${(e as Error).message}`;
+        }
+      }
       results.push(r);
       this.renderResultChip(log, r);
+      // 长任务进度与结果反馈作为同一恢复单元立即保存，防下一动作在飞时崩溃导致重放已成功写入。
+      if (this.task?.loop.status === "active") {
+        this.task.progress = applyToolResult(this.task.progress, { tool: r.action, success: r.ok });
+        this.tickChecklist();
+      }
+      // 每个真实结果立即成为独立系统回报并落会话；不等整批/下一轮总结，防崩溃后状态失忆。
+      this.pushFeedback(log, `${r.action}: ${r.ok ? "成功" : "失败"} — ${r.message}`, r.attachment ? [r.attachment] : undefined);
+      this.persistSession();
+    }
+    for (const a of blockedWrites) {
+      const blocked: ActionResult = { ok: false, action: a.action, kind: "write", message: "未执行：同轮包含查询，须先读取真实查询回报" };
+      this.renderResultChip(log, blocked);
+    }
+    if (blockedWrites.length) {
+      this.pushFeedback(
+        log,
+        `已阻止 ${blockedWrites.length} 个与查询同轮混发的写动作（${blockedWrites.map((a) => a.action).join("、")}）。它们均未执行；请基于上方真实查询结果重新决定，下一轮再发必要写动作。`,
+      );
+      this.persistSession();
     }
     // Notice 是纯文本，wikilink 语法裸露——剥成显示名
-    new Notice(results.map((r) => `${r.action} ${r.ok ? "✅" : "❌"} ${r.message.replace(/\[\[[^\]|]*\|([^\]]*)\]\]/g, "$1").replace(/\[\[([^\]|]*)\]\]/g, "$1")}`).join("\n"));
+    if (results.length) {
+      new Notice(results.map((r) => `${r.action} ${r.ok ? "✅" : "❌"} ${r.message.replace(/\[\[[^\]|]*\|([^\]]*)\]\]/g, "$1").replace(/\[\[([^\]|]*)\]\]/g, "$1")}`).join("\n"));
+    }
     log.scrollTop = log.scrollHeight;
-    return { reply, acts, results, malformed: false };
+    return { reply, acts, results, malformed: false, blockedWrites, deduped };
   }
 
   /** 回合主体：期望 messages 以 user（或动作反馈）结尾。普通对话保持两轮确认；sb-plan 触发长任务循环。 */
@@ -684,12 +737,9 @@ export class ChatView extends ItemView {
       if (plan && plan.length >= 2) {
         this.armTask(plan, first.results);
         this.paintChecklist(log);
-        const seedLines = first.results.length
-          ? `\n本轮动作结果：\n${first.results.map((r) => `- ${r.action}: ${r.ok ? "成功" : "失败"} — ${r.message}`).join("\n")}${await this.memoryAppendix(first.results)}`
-          : "";
         this.pushFeedback(
           log,
-          `计划已接受，系统进入逐轮执行模式。请按每轮系统提示执行：发出本轮必要的 sb-action 动作块，等待结果回喂与打勾；全部打勾后发 sb-done 声明并总结。${seedLines}`,
+          `计划已接受，系统进入逐轮执行模式。请按每轮系统提示执行：发出本轮必要的 sb-action 动作块，等待结果回喂与打勾；全部打勾后发 sb-done 声明并总结。${await this.memoryAppendix(first.results)}`,
           resultAttachments(first.results),
         );
         this.persistSession();
@@ -705,14 +755,24 @@ export class ChatView extends ItemView {
         return;
       } else if (first.results.length) {
         const isQuery = first.results.every((r) => r.kind === "query");
+        const instruction = first.blockedWrites.length
+          ? "查询结果已回喂，刚才混发的写动作均未执行。请基于真实结果重新决定，并在本轮只发必要写动作；不要伪造结果。"
+          : isQuery
+            ? "请基于以上查询结果回答用户，引用真实数据，不要编造。不要再发新的动作块。"
+            : "请向用户简短确认结果；失败时说明原因。不要再发新的动作块。";
+        this.pushFeedback(log, `${await this.memoryAppendix(first.results)}\n${instruction}`, resultAttachments(first.results));
+      }
+      // 第 2 轮：确认/纠错；若第 1 轮因查询屏障阻止了写动作，本轮才允许基于真实结果写入。
+      const second = await this.execRound(log, sys);
+      if (first.blockedWrites.length && second.results.length) {
+        const isQuery = second.results.every((r) => r.kind === "query");
         this.pushFeedback(
           log,
-          `${first.results.map((r) => `- ${r.action}: ${r.ok ? "成功" : "失败"} — ${r.message}`).join("\n")}${await this.memoryAppendix(first.results)}\n${isQuery ? "请基于以上查询结果回答用户，引用真实数据，不要编造。" : "请向用户简短确认结果；失败时说明原因。"}不要再发新的动作块。`,
-          resultAttachments(first.results),
+          `${await this.memoryAppendix(second.results)}\n${isQuery ? "请基于真实查询结果回答，不要编造。" : "请简短确认写操作结果；失败时说明原因。"}不要再发新的动作块。`,
+          resultAttachments(second.results),
         );
+        await this.execRound(log, sys);
       }
-      // 第 2 轮：确认/纠错
-      await this.execRound(log, sys);
     } catch (e) {
       log.createDiv("sb-ai-msg sb-ai-assistant sb-ai-error").setText(`出错: ${(e as Error).message}`);
       if (this.task && this.task.loop.status === "active") {
@@ -756,10 +816,8 @@ export class ChatView extends ItemView {
       const { reply, acts, results, malformed } = await this.execRound(log, sys);
       loop.runsUsed += 1;
 
-      // 以最新清单为基座打勾：用户可能在 await 期间点了人工确认，旧快照会静默回滚它
-      let p = this.task.progress;
-      for (const r of results) p = applyToolResult(p, { tool: r.action, success: r.ok });
-      this.task.progress = p;
+      // execRound 已在每个结果返回时打勾并持久化；这里只读最新清单，不重复应用同批证据。
+      const p = this.task.progress;
       this.tickChecklist();
       this.persistSession();
 
@@ -802,7 +860,7 @@ export class ChatView extends ItemView {
       if (results.length) {
         this.pushFeedback(
           log,
-          `${results.map((r) => `- ${r.action}: ${r.ok ? "成功" : "失败"} — ${r.message}`).join("\n")}${await this.memoryAppendix(results)}\n请继续执行清单中未完成的步骤；全部打勾后发 sb-done 声明并总结（无绑定动作的综合步骤，成果写出后随声明一并勾掉）。`,
+          `${await this.memoryAppendix(results)}\n请继续执行清单中未完成的步骤；全部打勾后发 sb-done 声明并总结（无绑定动作的综合步骤，成果写出后随声明一并勾掉）。`,
           resultAttachments(results),
         );
       } else if (!malformed && acts.length === 0 && !claim) {
